@@ -1,0 +1,210 @@
+import time                             # 시간 지연 및 반복 루프 속도 제어용 모듈
+import struct                           # 바이너리 데이터 변환 및 WAV 헤더 분석용 모듈
+from machine import I2S, Pin, SPI     # I2S 오디오 출력, GPIO 제어, SPI 통신용 모듈
+import os                              # 파일 시스템 접근용 모듈
+import gc                              # 메모리 정리용 가비지 컬렉션 모듈
+
+# =========================
+# 설정
+# =========================
+
+BUTTON_PIN = 27                       # 재생 시작 버튼 GPIO 번호
+LED_PIN    = 14                       # 재생 상태 표시 LED GPIO 번호
+
+I2S_SCK = 10                          # I2S 비트 클럭(BCLK) 핀
+I2S_WS  = 11                          # I2S 워드 선택(LRCLK) 핀
+I2S_SD  = 13                          # I2S 오디오 데이터 출력 핀
+
+sd_mounted = False                    # SD 카드 마운트 완료 여부 저장 변수
+
+
+# =========================
+# SD 카드 초기화
+# =========================
+
+def init_sd_card():                   # SD 카드 초기화 및 마운트 함수
+    global sd_mounted                 # 전역 변수 사용 선언
+
+    if sd_mounted:                    # 이미 마운트 되어 있으면
+        return True                   # 다시 초기화하지 않고 True 반환
+
+    try:
+        spi = SPI(                    # SPI 통신 객체 생성
+            0,                        # SPI 포트 번호
+            baudrate=1_000_000,       # SPI 통신 속도 설정
+            sck=Pin(18),              # SPI 클럭 핀
+            mosi=Pin(19),             # SPI 데이터 출력 핀
+            miso=Pin(16)              # SPI 데이터 입력 핀
+        )
+
+        import sdcard                 # SD 카드 드라이버 로딩
+        sd = sdcard.SDCard(spi, Pin(17))  # SD 카드 객체 생성 (CS 핀 사용)
+        os.mount(sd, "/sd")           # SD 카드를 /sd 경로에 마운트
+
+        sd_mounted = True             # 마운트 완료 상태 저장
+        print("SD 카드 마운트 성공")          # 성공 메시지 출력
+        return True                   # 성공 시 True 반환
+
+    except Exception as e:            # 오류 발생 시
+        print("SD 카드 마운트 실패")      # 실패 메시지 출력
+        return False                  # 실패 시 False 반환
+
+
+# =========================
+# WAV 헤더 분석
+# =========================
+
+def read_wav_info(f):                 # WAV 파일 헤더 분석 함수
+    riff = f.read(12)                 # WAV 파일 첫 12바이트 읽기
+
+    if riff[0:4] != b"RIFF":          # RIFF 헤더가 아니면
+        raise Exception("RIFF 파일 형식이 아닙니다.")   # 예외 발생
+
+    if riff[8:12] != b"WAVE":         # WAVE 포맷이 아니면
+        raise Exception("WAVE 오디오 형식이 아닙니다.")   # 예외 발생
+
+    channels = 1                      # 기본 채널 수 초기값
+    sample_rate = 16000               # 기본 샘플링 속도 초기값
+    bits = 16                         # 기본 비트 수 초기값
+    data_size = 0                     # 오디오 데이터 크기 저장 변수
+    data_start = 0                    # 실제 오디오 데이터 시작 위치 저장 변수
+
+    while True:                       # 데이터 청크(data chunk)를 찾을 때까지 반복
+        chunk = f.read(8)             # 청크 헤더 8바이트 읽기
+
+        if len(chunk) < 8:            # 청크 길이가 부족하면
+            raise Exception("오디오 데이터 청크를 찾을 수 없습니다.")  # 예외 발생
+
+        chunk_id = chunk[0:4]         # 청크 이름 추출
+        chunk_size = struct.unpack("<I", chunk[4:8])[0]  # 청크 크기 추출
+
+        if chunk_id == b"fmt ":       # fmt 청크인 경우
+            fmt = f.read(chunk_size)  # fmt 데이터 읽기
+
+            channels = struct.unpack("<H", fmt[2:4])[0]      # 채널 수 읽기
+            sample_rate = struct.unpack("<I", fmt[4:8])[0]   # 샘플링 속도 읽기
+            bits = struct.unpack("<H", fmt[14:16])[0]        # 비트 수 읽기
+
+            if bits != 16:            # 16비트가 아니면
+                raise Exception("16비트 WAV 파일만 지원합니다.")  # 예외 발생
+
+        elif chunk_id == b"data":     # 실제 오디오 데이터 청크 발견 시
+            data_size = chunk_size    # 오디오 데이터 크기 저장
+            data_start = f.tell()     # 현재 파일 위치 저장
+            break                     # 반복 종료
+
+        else:                         # 필요 없는 청크인 경우
+            f.seek(f.tell() + chunk_size)  # 해당 청크 건너뛰기
+
+    return channels, sample_rate, bits, data_size, data_start  # 분석 결과 반환
+
+
+# =========================
+# WAV 재생
+# =========================
+
+def play_wav():                       # WAV 파일 재생 함수
+    led = Pin(LED_PIN, Pin.OUT)       # LED 핀 출력 모드 설정
+    led.on()                          # 재생 시작 표시 LED 켜기
+
+    audio = None                      # I2S 객체 초기화
+    f = None                          # 파일 객체 초기화
+
+    try:
+        print("음성 파일(voice.wav)을 여는 중")       # 파일 열기 메시지 출력
+
+        f = open("/sd/voice.wav", "rb")  # WAV 파일 바이너리 읽기 모드로 열기
+
+        print("WAV 파일 헤더 분석 중")      # 헤더 분석 시작 메시지 출력
+
+        channels, sample_rate, bits, data_size, data_start = read_wav_info(f)  # WAV 헤더 분석
+
+        print("샘플링 주파수(Hz):", sample_rate)   # 샘플링 속도 출력
+        print("비트 수(Bits):", bits)          # 비트 수 출력
+        print("채널 수(Channels):", channels)  # 채널 수 출력
+
+        print("I2S 하드웨어 초기화 중")              # I2S 초기화 메시지 출력
+
+        audio = I2S(                  # I2S 출력 객체 생성
+            0,                        # I2S 포트 번호
+            sck=Pin(I2S_SCK),         # 비트 클럭 핀 지정
+            ws=Pin(I2S_WS),           # 워드 선택 핀 지정
+            sd=Pin(I2S_SD),           # 오디오 데이터 출력 핀 지정
+            mode=I2S.TX,              # 송신 모드 설정
+            bits=16,                  # 16비트 오디오 출력
+            format=I2S.MONO,          # 모노 출력 설정
+            rate=sample_rate,         # WAV 파일 샘플링 속도 적용
+            ibuf=8192                 # 내부 버퍼 크기 설정
+        )
+
+        f.seek(data_start)            # 파일 포인터를 실제 오디오 데이터 시작 위치로 이동
+
+        print("오디오 재생 시작")            # 재생 시작 메시지 출력
+
+        remain = data_size                # 남은 데이터 크기 저장
+
+        while remain > 0:             # 모든 오디오 데이터를 재생할 때까지 반복
+            data = f.read(1024)       # 1024바이트씩 읽기
+
+            if not data:              # 읽은 데이터가 없으면
+                break                 # 반복 종료
+
+            audio.write(data)         # I2S 스피커로 오디오 데이터 출력
+            remain -= len(data)       # 남은 데이터 크기 감소
+
+        print("오디오 재생 완료")            # 재생 완료 메시지 출력
+
+    except Exception as e:            # 오류 발생 시
+        print("오류 종류:", type(e)) # 오류 타입 출력
+
+    finally:                          # 정상 종료 또는 오류 여부와 관계없이 실행
+
+        if audio:                     # I2S 객체가 존재하면
+            try:
+                audio.deinit()        # I2S 하드웨어 리소스 해제
+            except:
+                pass                  # 오류 무시
+
+        if f:                         # 파일 객체가 존재하면
+            try:
+                f.close()             # 파일 닫기
+            except:
+                pass                  # 오류 무시
+
+        led.off()                     # 재생 종료 표시 LED 끄기
+        gc.collect()                  # 메모리 정리
+
+
+# =========================
+# 메인 루프
+# =========================
+
+def main():                           # 메인 함수
+    button = Pin(BUTTON_PIN, Pin.IN, Pin.PULL_UP)  # 버튼 핀 입력 모드 설정
+    led = Pin(LED_PIN, Pin.OUT)      # LED 핀 출력 모드 설정
+    led.off()                        # 시작 시 LED 끄기
+
+    if not init_sd_card():           # SD 카드 초기화 실패 시
+        return                       # 프로그램 종료
+
+    print("재생 버튼을 누르세요")            # 버튼 입력 대기 메시지 출력
+
+    last_state = 1                   # 이전 버튼 상태 저장 변수
+
+    while True:                      # 무한 반복 루프
+        current = button.value()     # 현재 버튼 상태 읽기
+
+        if current == 0 and last_state == 1:  # 버튼이 눌린 순간 감지
+            time.sleep(0.05)         # 버튼 채터링 제거용 짧은 지연
+
+            if button.value() == 0:  # 버튼이 실제 눌린 상태인지 재확인
+                play_wav()           # WAV 재생 함수 호출
+
+                while button.value() == 0:  # 버튼이 눌려 있는 동안 대기
+                    time.sleep(0.01) # CPU 점유율 감소용 짧은 지연
+
+        last_state = current         # 현재 버튼 상태 저장
+        time.sleep(0.01)             # 반복 루프 속도 조절
+
+
+main()                               # 메인 함수 실행
